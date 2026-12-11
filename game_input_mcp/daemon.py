@@ -1145,9 +1145,40 @@ def _single_instance():
     return handle
 
 
+def _hide_own_console() -> bool:
+    """Hide the console window when it belongs to the daemon alone.
+
+    The scheduled task starts the venv's pythonw.exe, but uv's venv launcher runs the
+    console interpreter (python.exe) under it, so Windows gives the daemon a visible
+    console nobody reads (the log also goes to daemon.log). Hide it only when every
+    process attached to the console is this process or its launcher: started by hand
+    from a terminal, the shell is attached too and the console stays as it is.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetConsoleWindow.restype = wintypes.HWND
+    hwnd = kernel32.GetConsoleWindow()
+    if not hwnd:
+        return False
+    pids = (wintypes.DWORD * 16)()
+    count = kernel32.GetConsoleProcessList(pids, len(pids))
+    if not 0 < count <= len(pids):
+        return False
+    ours = {os.getpid(), os.getppid()}
+    if any(pids[i] not in ours for i in range(count)):
+        return False
+    ctypes.WinDLL("user32").ShowWindow(hwnd, 0)  # SW_HIDE
+    return True
+
+
 def main() -> int:
     global CONFIG
+    hid_console = _hide_own_console()
     _setup_logging()
+    if hid_console:
+        log.info("hid the daemon's own console window")
     instance = _single_instance()  # noqa: F841 - held for the process lifetime
     if instance is None:
         log.info("another daemon already serves %s; exiting", ipc.pipe_name())
