@@ -557,6 +557,75 @@ SPI_GETFOREGROUNDLOCKTIMEOUT = 0x2000
 SPI_SETFOREGROUNDLOCKTIMEOUT = 0x2001
 SPIF_SENDCHANGE = 0x2
 VK_MENU = 0x12  # Alt — self-press resets last-input timestamp
+# A key pressed between Alt down and Alt up stops the Alt tap from opening the
+# system menu of whichever window ends up with the key-up. 0xE8 is unassigned.
+VK_MENU_MASK = 0xE8
+GUI_INMENUMODE = 0x00000004
+GUI_SYSTEMMENUMODE = 0x00000008
+WM_CANCELMODE = 0x001F
+
+
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)]
+user32.GetGUIThreadInfo.restype = wintypes.BOOL
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+
+
+def alt_unlock_events() -> list[tuple[int, int]]:
+    """(vk, flags) for the Alt tap that unlocks SetForegroundWindow.
+
+    A bare Alt down/up opens the system menu: a game left in that state stops
+    presenting or never captures the mouse. The masking key in between
+    prevents it.
+    """
+    return [
+        (VK_MENU, 0),
+        (VK_MENU_MASK, 0),
+        (VK_MENU_MASK, KEYEVENTF_KEYUP),
+        (VK_MENU, KEYEVENTF_KEYUP),
+    ]
+
+
+def thread_menu_mode(tid: int) -> int:
+    """Menu-mode flags of a GUI thread (0 when none or when the query fails)."""
+    info = GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(GUITHREADINFO)
+    if not tid or not user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+        return 0
+    return int(info.flags) & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE)
+
+
+def cancel_menu_mode(hwnd: int, tid: int, *, wait_s: float = 0.25) -> dict:
+    """Take a window out of menu mode after a forced activation.
+
+    WM_CANCELMODE is what the system itself sends; no key reaches the game.
+    """
+    before = thread_menu_mode(tid)
+    if not before:
+        return {"menu_mode_before": 0, "menu_mode_after": 0}
+    user32.PostMessageW(hwnd, WM_CANCELMODE, 0, 0)
+    deadline = time.monotonic() + wait_s
+    after = before
+    while time.monotonic() < deadline:
+        after = thread_menu_mode(tid)
+        if not after:
+            break
+        time.sleep(0.01)
+    return {"menu_mode_before": before, "menu_mode_after": after}
 
 
 def focus_window_detailed(pid: int) -> dict:
@@ -602,8 +671,8 @@ def focus_window_detailed(pid: int) -> dict:
         # SendInput for one key — and it doesn't require building INPUT
         # structures, which keeps this branch cheap.
         with _injecting():  # our own input: must not be mistaken for the user's
-            user32.keybd_event(VK_MENU, 0, 0, 0)
-            user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+            for vk, flags in alt_unlock_events():
+                user32.keybd_event(vk, 0, flags, 0)
 
         fg_hwnd = user32.GetForegroundWindow()
         fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
@@ -632,8 +701,10 @@ def focus_window_detailed(pid: int) -> dict:
 
         final_fg = user32.GetForegroundWindow()
         success = (final_fg == hwnd)
+        menu = cancel_menu_mode(hwnd, target_tid)
 
         return {
+            **menu,
             "success": success,
             "hwnd": hwnd,
             "path": "force-foreground",
