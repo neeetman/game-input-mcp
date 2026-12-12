@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 import struct
 import threading
 import time
@@ -213,6 +214,62 @@ class Client:
 
 Handler = Callable[[dict], Any]
 
+log = logging.getLogger("game-input-daemon.ipc")
+SLOW_REQUEST_S = 3.0
+
+
+class SlowRequestTracer:
+    """Which requests are in flight and for how long.
+
+    A request that holds a worker longer than ``threshold_s`` is reported once
+    while it runs (with every thread's stack, by the server's monitor) and once
+    when it ends, so a stalled daemon leaves the method and the place it hung.
+    """
+
+    def __init__(self, threshold_s: float = SLOW_REQUEST_S, clock: Callable[[], float] = time.monotonic) -> None:
+        self.threshold_s = threshold_s
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._ids = itertools.count(1)
+        self._open: dict[int, tuple[str, float]] = {}
+        self._reported: set[int] = set()
+
+    def begin(self, method: str) -> int:
+        token = next(self._ids)
+        with self._lock:
+            self._open[token] = (method, self._clock())
+        return token
+
+    def end(self, token: int) -> tuple[str, float] | None:
+        """(method, seconds) when the request ran past the threshold, else None."""
+        with self._lock:
+            method, started = self._open.pop(token)
+            self._reported.discard(token)
+        took = self._clock() - started
+        return (method, took) if took >= self.threshold_s else None
+
+    def overdue(self) -> list[tuple[str, float]]:
+        """Requests past the threshold that were not reported yet."""
+        now = self._clock()
+        out = []
+        with self._lock:
+            for token, (method, started) in self._open.items():
+                if token not in self._reported and now - started >= self.threshold_s:
+                    self._reported.add(token)
+                    out.append((method, now - started))
+        return out
+
+
+def format_thread_stacks() -> str:
+    import sys
+    import traceback
+
+    names = {t.ident: t.name for t in threading.enumerate()}
+    parts = []
+    for ident, frame in sys._current_frames().items():
+        parts.append(f"--- thread {names.get(ident, ident)}\n" + "".join(traceback.format_stack(frame, limit=12)))
+    return "\n".join(parts)
+
 
 class Server:
     """Multi-instance named-pipe server. Each ConnectNamedPipe spawns a worker
@@ -228,6 +285,16 @@ class Server:
         self._name = name or pipe_name()
         self._handlers: dict[str, Handler] = {}
         self._stop = threading.Event()
+        self._tracer = SlowRequestTracer()
+
+    def start_slow_request_watch(self) -> None:
+        threading.Thread(target=self._watch_slow_requests, name="slow-request-watch", daemon=True).start()
+
+    def _watch_slow_requests(self) -> None:
+        while not self._stop.wait(1.0):
+            for method, age in self._tracer.overdue():
+                log.warning("request %s still running after %.1f s; thread stacks:\n%s",
+                            method, age, format_thread_stacks())
 
     def register(self, method: str, handler: Handler) -> None:
         self._handlers[method] = handler
@@ -309,6 +376,7 @@ class Server:
         handler = self._handlers.get(method)
         if handler is None:
             return {"id": req_id, "ok": False, "error": f"unknown method: {method}"}
+        token = self._tracer.begin(str(method))
         try:
             result = handler(params)
             return {"id": req_id, "ok": True, "result": result}
@@ -319,3 +387,7 @@ class Server:
                 "id": req_id, "ok": False,
                 "error": f"{type(e).__name__}: {e}\n{tb}",
             }
+        finally:
+            slow = self._tracer.end(token)
+            if slow:
+                log.warning("request %s took %.1f s", slow[0], slow[1])
