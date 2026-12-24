@@ -555,7 +555,6 @@ def get_monitor_rects() -> list["Rect"]:
 
 SPI_GETFOREGROUNDLOCKTIMEOUT = 0x2000
 SPI_SETFOREGROUNDLOCKTIMEOUT = 0x2001
-SPIF_SENDCHANGE = 0x2
 VK_MENU = 0x12  # Alt — self-press resets last-input timestamp
 # A key pressed between Alt down and Alt up stops the Alt tap from opening the
 # system menu of whichever window ends up with the key-up. 0xE8 is unassigned.
@@ -656,13 +655,14 @@ def focus_window_detailed(pid: int) -> dict:
     if user32.GetForegroundWindow() == hwnd:
         return {"success": True, "hwnd": hwnd, "path": "already-foreground"}
 
-    # Snapshot the system lock timeout and zero it out for the duration.
+    # Snapshot the system lock timeout and zero it out for the duration. No
+    # SPIF_SENDCHANGE: it messages every top-level window, hung ones included.
     old_timeout = wintypes.UINT(0)
     user32.SystemParametersInfoW(
         SPI_GETFOREGROUNDLOCKTIMEOUT, 0, ctypes.byref(old_timeout), 0
     )
     user32.SystemParametersInfoW(
-        SPI_SETFOREGROUNDLOCKTIMEOUT, 0, 0, SPIF_SENDCHANGE
+        SPI_SETFOREGROUNDLOCKTIMEOUT, 0, 0, 0
     )
 
     try:
@@ -719,7 +719,7 @@ def focus_window_detailed(pid: int) -> dict:
         }
     finally:
         user32.SystemParametersInfoW(
-            SPI_SETFOREGROUNDLOCKTIMEOUT, 0, old_timeout.value, SPIF_SENDCHANGE
+            SPI_SETFOREGROUNDLOCKTIMEOUT, 0, old_timeout.value, 0
         )
 
 
