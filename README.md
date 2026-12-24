@@ -16,7 +16,7 @@ elevated Win32 `SendInput` daemon.
   `allow_window_mutation`; refuses minimized, maximized and fullscreen windows.
 - `capture(target, region?, scope?, backend?, max_width?)` - capture target
   pixels and return `frame_id`, `image_path`, and geometry metadata.
-- `focus_target(target)` / `focus_window(pid)` - bring the target foreground.
+- `focus_target(target)` / `focus_window(pid)` - bring the target foreground. The result names the process in front before and after (`fg_before_process`, `final_fg_process`). An open Windows search box or start menu (SearchHost, StartMenuExperienceHost, ShellExperienceHost) that refuses to give way is closed with one Escape (`shell_flyout_closed`); no other program's window gets that key. With text in the search box the first Escape only clears the text: the call fails and the next one closes the box.
 - `mouse_click(..., scope="capture", frame_id=...)`
 - `mouse_drag(..., scope="capture", frame_id=...)`
 - `scroll(..., scope="capture", frame_id=...)`
