@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
+import queue
 import struct
 import threading
 import time
@@ -213,9 +215,110 @@ class Client:
 
 Handler = Callable[[dict], Any]
 
+log = logging.getLogger("game-input-daemon.ipc")
+SLOW_REQUEST_S = 3.0
+
+
+class SlowRequestTracer:
+    """Which requests are in flight and for how long.
+
+    A request that holds a worker longer than ``threshold_s`` is reported once
+    while it runs (with every thread's stack, by the server's monitor) and once
+    when it ends, so a stalled daemon leaves the method and the place it hung.
+    """
+
+    def __init__(self, threshold_s: float = SLOW_REQUEST_S, clock: Callable[[], float] = time.monotonic) -> None:
+        self.threshold_s = threshold_s
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._ids = itertools.count(1)
+        self._open: dict[int, tuple[str, float]] = {}
+        self._reported: set[int] = set()
+
+    def begin(self, method: str) -> int:
+        token = next(self._ids)
+        with self._lock:
+            self._open[token] = (method, self._clock())
+        return token
+
+    def end(self, token: int) -> tuple[str, float] | None:
+        """(method, seconds) when the request ran past the threshold, else None."""
+        with self._lock:
+            method, started = self._open.pop(token)
+            self._reported.discard(token)
+        took = self._clock() - started
+        return (method, took) if took >= self.threshold_s else None
+
+    def overdue(self) -> list[tuple[str, float]]:
+        """Requests past the threshold that were not reported yet."""
+        now = self._clock()
+        out = []
+        with self._lock:
+            for token, (method, started) in self._open.items():
+                if token not in self._reported and now - started >= self.threshold_s:
+                    self._reported.add(token)
+                    out.append((method, now - started))
+        return out
+
+
+def format_thread_stacks() -> str:
+    import sys
+    import traceback
+
+    names = {t.ident: t.name for t in threading.enumerate()}
+    parts = []
+    for ident, frame in sys._current_frames().items():
+        parts.append(f"--- thread {names.get(ident, ident)}\n" + "".join(traceback.format_stack(frame, limit=12)))
+    return "\n".join(parts)
+
+
+class WorkerPool:
+    """Threads that stay, so that a request does not start one.
+
+    The interpreter starts a thread with its lock held. When the system is slow
+    to create one (seen for seconds around a focus change), the whole process
+    stands still. A thread is started only when every worker is busy.
+    """
+
+    def __init__(self, target: Callable[[Any], None], size: int = 8) -> None:
+        self._target = target
+        self._size = size
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._free = 0  # workers without a job, less the jobs still in the queue
+
+    def start(self) -> None:
+        for _ in range(self._size):
+            self._add_worker()
+
+    def _add_worker(self) -> None:
+        with self._lock:
+            self._free += 1
+        threading.Thread(target=self._run, name="pipe-worker", daemon=True).start()
+
+    def submit(self, item: Any) -> None:
+        with self._lock:
+            short = self._free <= 0
+        if short:
+            self._add_worker()
+        with self._lock:
+            self._free -= 1
+        self._jobs.put(item)
+
+    def _run(self) -> None:
+        while True:
+            item = self._jobs.get()
+            try:
+                self._target(item)
+            except Exception:  # noqa: BLE001 - a worker outlives its request
+                log.exception("request worker failed")
+            finally:
+                with self._lock:
+                    self._free += 1
+
 
 class Server:
-    """Multi-instance named-pipe server. Each ConnectNamedPipe spawns a worker
+    """Multi-instance named-pipe server. Each connection goes to a pooled worker
     thread that handles one request and disconnects.
 
     The daemon process owns one Server instance and registers handlers via
@@ -228,6 +331,16 @@ class Server:
         self._name = name or pipe_name()
         self._handlers: dict[str, Handler] = {}
         self._stop = threading.Event()
+        self._tracer = SlowRequestTracer()
+
+    def start_slow_request_watch(self) -> None:
+        threading.Thread(target=self._watch_slow_requests, name="slow-request-watch", daemon=True).start()
+
+    def _watch_slow_requests(self) -> None:
+        while not self._stop.wait(1.0):
+            for method, age in self._tracer.overdue():
+                log.warning("request %s still running after %.1f s; thread stacks:\n%s",
+                            method, age, format_thread_stacks())
 
     def register(self, method: str, handler: Handler) -> None:
         self._handlers[method] = handler
@@ -258,6 +371,8 @@ class Server:
         # only instance first: for that moment the pipe name did not exist, and a client
         # opening it got ERROR_FILE_NOT_FOUND ("daemon not found") from a running daemon.
         # Rapid back-to-back calls (a roam's look calibration) hit it mid-capture.
+        workers = WorkerPool(self._handle_one)
+        workers.start()
         pipe = listening_instance()
         while not self._stop.is_set():
             try:
@@ -267,8 +382,7 @@ class Server:
                 pipe = listening_instance()
                 continue
             connected, pipe = pipe, listening_instance()
-            t = threading.Thread(target=self._handle_one, args=(connected,), daemon=True)
-            t.start()
+            workers.submit(connected)
         win32file.CloseHandle(pipe)
 
     def _handle_one(self, pipe) -> None:
@@ -309,6 +423,7 @@ class Server:
         handler = self._handlers.get(method)
         if handler is None:
             return {"id": req_id, "ok": False, "error": f"unknown method: {method}"}
+        token = self._tracer.begin(str(method))
         try:
             result = handler(params)
             return {"id": req_id, "ok": True, "result": result}
@@ -319,3 +434,7 @@ class Server:
                 "id": req_id, "ok": False,
                 "error": f"{type(e).__name__}: {e}\n{tb}",
             }
+        finally:
+            slow = self._tracer.end(token)
+            if slow:
+                log.warning("request %s took %.1f s", slow[0], slow[1])

@@ -555,8 +555,99 @@ def get_monitor_rects() -> list["Rect"]:
 
 SPI_GETFOREGROUNDLOCKTIMEOUT = 0x2000
 SPI_SETFOREGROUNDLOCKTIMEOUT = 0x2001
-SPIF_SENDCHANGE = 0x2
 VK_MENU = 0x12  # Alt — self-press resets last-input timestamp
+# A key pressed between Alt down and Alt up stops the Alt tap from opening the
+# system menu of whichever window ends up with the key-up. 0xE8 is unassigned.
+VK_MENU_MASK = 0xE8
+GUI_INMENUMODE = 0x00000004
+GUI_SYSTEMMENUMODE = 0x00000008
+WM_CANCELMODE = 0x001F
+
+
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)]
+user32.GetGUIThreadInfo.restype = wintypes.BOOL
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                                       wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+
+
+def alt_unlock_events() -> list[tuple[int, int]]:
+    """(vk, flags) for the Alt tap that unlocks SetForegroundWindow.
+
+    A bare Alt down/up opens the system menu: a game left in that state stops
+    presenting or never captures the mouse. The masking key in between
+    prevents it.
+    """
+    return [
+        (VK_MENU, 0),
+        (VK_MENU_MASK, 0),
+        (VK_MENU_MASK, KEYEVENTF_KEYUP),
+        (VK_MENU, KEYEVENTF_KEYUP),
+    ]
+
+
+def thread_menu_mode(tid: int) -> int:
+    """Menu-mode flags of a GUI thread (0 when none or when the query fails)."""
+    info = GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(GUITHREADINFO)
+    if not tid or not user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+        return 0
+    return int(info.flags) & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE)
+
+
+def cancel_menu_mode(hwnd: int, tid: int, *, wait_s: float = 0.25) -> dict:
+    """Take a window out of menu mode after a forced activation.
+
+    WM_CANCELMODE is what the system itself sends; no key reaches the game.
+    """
+    before = thread_menu_mode(tid)
+    if not before:
+        return {"menu_mode_before": 0, "menu_mode_after": 0}
+    user32.PostMessageW(hwnd, WM_CANCELMODE, 0, 0)
+    deadline = time.monotonic() + wait_s
+    after = before
+    while time.monotonic() < deadline:
+        after = thread_menu_mode(tid)
+        if not after:
+            break
+        time.sleep(0.01)
+    return {"menu_mode_before": before, "menu_mode_after": after}
+
+
+SW_RESTORE = 9
+SWP_SHOW_ON_TOP_ASYNC = 0x4000 | 0x0040 | 0x0010 | 0x0002 | 0x0001  # ASYNCWINDOWPOS SHOWWINDOW NOACTIVATE NOMOVE NOSIZE
+SMTO_ABORTIFHUNG = 0x0002
+BUSY_TARGET_WAIT_S = 10.0  # well inside the client's 30 s read timeout
+
+
+def window_answers(hwnd: int, timeout_ms: int = 200) -> bool:
+    """Whether the window's thread handles messages right now (bounded wait)."""
+    return bool(user32.SendMessageTimeoutW(hwnd, 0, 0, 0, SMTO_ABORTIFHUNG, timeout_ms, None))
+
+
+def _wait_until(check, wait_s: float) -> bool:
+    deadline = time.monotonic() + wait_s
+    while not check():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 def focus_window_detailed(pid: int) -> dict:
@@ -565,13 +656,20 @@ def focus_window_detailed(pid: int) -> dict:
     Three layers of Windows focus-stealing defense, each defeated by a
     different trick (all required in worst case):
 
-      1. last-input rule         → self-press Alt via keybd_event so our
+      1. last-input rule         -> self-press Alt via keybd_event so our
                                     process holds the freshest input
                                     timestamp.
-      2. foreground lock timeout → SystemParametersInfo zero-out, restore
+      2. foreground lock timeout -> SystemParametersInfo zero-out, restore
                                     afterwards.
-      3. SetForegroundWindow ACL → AttachThreadInput borrows the current
+      3. SetForegroundWindow ACL -> AttachThreadInput borrows the current
                                     foreground thread's privilege.
+
+    Nothing here may wait for another window's thread without a limit: a game
+    that loads its level answers no message for seconds. A call that waited for
+    one also blocked thread creation in this process, and the interpreter starts
+    threads with its lock held, so the whole daemon stood still. So the window
+    is shown and raised asynchronously, the target's input queue is never
+    attached, and the foreground window's only when that window answers.
 
     Truth is always GetForegroundWindow() == hwnd at the end. SFW's
     return value is unreliable across animations / restore transitions.
@@ -580,21 +678,23 @@ def focus_window_detailed(pid: int) -> dict:
     if not hwnd:
         return {"success": False, "error": "no window for pid", "hwnd": 0}
 
-    SW_RESTORE = 9
-    SW_SHOW = 5
-    user32.ShowWindow(hwnd, SW_RESTORE)
+    def in_front() -> bool:
+        return user32.GetForegroundWindow() == hwnd
 
-    if user32.GetForegroundWindow() == hwnd:
+    user32.ShowWindowAsync(hwnd, SW_RESTORE)
+    if user32.IsIconic(hwnd):
+        _wait_until(lambda: not user32.IsIconic(hwnd), 1.0)
+
+    if in_front():
         return {"success": True, "hwnd": hwnd, "path": "already-foreground"}
 
-    # Snapshot the system lock timeout and zero it out for the duration.
+    # Snapshot the system lock timeout and zero it out for the duration. No
+    # SPIF_SENDCHANGE: it messages every top-level window, hung ones included.
     old_timeout = wintypes.UINT(0)
     user32.SystemParametersInfoW(
         SPI_GETFOREGROUNDLOCKTIMEOUT, 0, ctypes.byref(old_timeout), 0
     )
-    user32.SystemParametersInfoW(
-        SPI_SETFOREGROUNDLOCKTIMEOUT, 0, 0, SPIF_SENDCHANGE
-    )
+    user32.SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, 0, 0)
 
     try:
         # Self-press Alt so we satisfy the "last received input" rule.
@@ -602,53 +702,60 @@ def focus_window_detailed(pid: int) -> dict:
         # SendInput for one key — and it doesn't require building INPUT
         # structures, which keeps this branch cheap.
         with _injecting():  # our own input: must not be mistaken for the user's
-            user32.keybd_event(VK_MENU, 0, 0, 0)
-            user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+            for vk, flags in alt_unlock_events():
+                user32.keybd_event(vk, 0, flags, 0)
 
         fg_hwnd = user32.GetForegroundWindow()
         fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
         target_tid = user32.GetWindowThreadProcessId(hwnd, None)
         my_tid = kernel32.GetCurrentThreadId()
 
-        attached = []
-        attach_fg_ok = None
-        attach_tg_ok = None
-        if fg_tid and fg_tid != my_tid:
-            attach_fg_ok = bool(user32.AttachThreadInput(my_tid, fg_tid, True))
-            if attach_fg_ok:
-                attached.append(fg_tid)
-        if target_tid and target_tid != my_tid:
-            attach_tg_ok = bool(user32.AttachThreadInput(my_tid, target_tid, True))
-            if attach_tg_ok:
-                attached.append(target_tid)
+        user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_SHOW_ON_TOP_ASYNC)
+        sfw_ret = bool(user32.SetForegroundWindow(hwnd))
+        success = _wait_until(in_front, 0.3)
 
-        try:
-            user32.BringWindowToTop(hwnd)
-            user32.ShowWindow(hwnd, SW_SHOW)
-            sfw_ret = bool(user32.SetForegroundWindow(hwnd))
-        finally:
-            for tid in attached:
-                user32.AttachThreadInput(my_tid, tid, False)
+        fg_answers = attach_fg_ok = None
+        if not success and fg_tid and fg_tid not in (my_tid, target_tid):
+            fg_answers = window_answers(fg_hwnd)
+            if fg_answers:
+                attach_fg_ok = bool(user32.AttachThreadInput(my_tid, fg_tid, True))
+                try:
+                    sfw_ret = bool(user32.SetForegroundWindow(hwnd))
+                finally:
+                    if attach_fg_ok:
+                        user32.AttachThreadInput(my_tid, fg_tid, False)
+                success = _wait_until(in_front, 0.3)
 
-        final_fg = user32.GetForegroundWindow()
-        success = (final_fg == hwnd)
+        # A target that is busy (loading) usually comes to the front once it answers
+        # again; the system can also drop the request, so it is asked once more then.
+        target_answers = None
+        if not success:
+            target_answers = window_answers(hwnd)
+            if not target_answers:
+                _wait_until(lambda: in_front() or window_answers(hwnd, 50), BUSY_TARGET_WAIT_S)
+                success = _wait_until(in_front, 0.3)
+                if not success and window_answers(hwnd):
+                    sfw_ret = bool(user32.SetForegroundWindow(hwnd))
+                    success = _wait_until(in_front, 0.3)
 
         return {
+            **cancel_menu_mode(hwnd, target_tid),
             "success": success,
             "hwnd": hwnd,
             "path": "force-foreground",
             "fg_before_hwnd": fg_hwnd,
             "fg_before_tid": fg_tid,
+            "fg_answers": fg_answers,
             "target_tid": target_tid,
+            "target_answers": target_answers,
             "attach_fg_ok": attach_fg_ok,
-            "attach_target_ok": attach_tg_ok,
             "sfw_returned": sfw_ret,
-            "final_fg_hwnd": final_fg,
+            "final_fg_hwnd": user32.GetForegroundWindow(),
             "old_lock_timeout_ms": old_timeout.value,
         }
     finally:
         user32.SystemParametersInfoW(
-            SPI_SETFOREGROUNDLOCKTIMEOUT, 0, old_timeout.value, SPIF_SENDCHANGE
+            SPI_SETFOREGROUNDLOCKTIMEOUT, 0, old_timeout.value, 0
         )
 
 

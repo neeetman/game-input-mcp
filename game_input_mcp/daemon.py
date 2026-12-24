@@ -1194,6 +1194,8 @@ def main() -> int:
     for name, handler in HANDLERS.items():
         server.register(name, handler)
 
+    server.start_slow_request_watch()
+
     watchdog = Watchdog(SESSIONS, on_expire=_release_session)
     watchdog.start()
 
