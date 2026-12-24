@@ -650,6 +650,36 @@ def _wait_until(check, wait_s: float) -> bool:
     return True
 
 
+# Windows shell windows that open over everything (search box, start menu, notifications)
+# and refuse to give the foreground away while they are open.
+SHELL_FLYOUT_PROCESSES = frozenset({"searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe"})
+
+
+def window_process(hwnd: int) -> str | None:
+    """Image name of the process that owns a window, or None."""
+    if not hwnd:
+        return None
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return exe_of_pid(pid.value) if pid.value else None
+
+
+def close_shell_flyout(wait_s: float = 1.0) -> bool | None:
+    """Close the shell flyout that is in front with a single Escape.
+
+    None when the front window is anything else: no key is sent then. Otherwise
+    whether another window came to the front.
+    """
+    front = get_foreground_hwnd()
+    if (window_process(front) or "").lower() not in SHELL_FLYOUT_PROCESSES:
+        return None
+    if get_foreground_hwnd() != front:  # the key goes to whatever is in front now
+        return None
+    stroke = resolve_key("escape", "scancode")
+    _send_inputs([_keystroke_input(stroke, key_up=False), _keystroke_input(stroke, key_up=True)])
+    return _wait_until(lambda: get_foreground_hwnd() != front, wait_s)
+
+
 def focus_window_detailed(pid: int) -> dict:
     """Bring the target window to foreground, return per-step diagnostics.
 
@@ -670,6 +700,10 @@ def focus_window_detailed(pid: int) -> dict:
     threads with its lock held, so the whole daemon stood still. So the window
     is shown and raised asynchronously, the target's input queue is never
     attached, and the foreground window's only when that window answers.
+
+    An open search box or start menu refuses every one of these steps. When one
+    of those shell windows is in front it is closed with one Escape and the
+    target is asked again (shell_flyout_closed in the result).
 
     Truth is always GetForegroundWindow() == hwnd at the end. SFW's
     return value is unreliable across animations / restore transitions.
@@ -707,6 +741,7 @@ def focus_window_detailed(pid: int) -> dict:
 
         fg_hwnd = user32.GetForegroundWindow()
         fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        fg_process = window_process(fg_hwnd)
         target_tid = user32.GetWindowThreadProcessId(hwnd, None)
         my_tid = kernel32.GetCurrentThreadId()
 
@@ -726,6 +761,13 @@ def focus_window_detailed(pid: int) -> dict:
                         user32.AttachThreadInput(my_tid, fg_tid, False)
                 success = _wait_until(in_front, 0.3)
 
+        flyout_closed = None
+        if not success:
+            flyout_closed = close_shell_flyout()
+            if flyout_closed:
+                sfw_ret = bool(user32.SetForegroundWindow(hwnd))
+                success = _wait_until(in_front, 0.3)
+
         # A target that is busy (loading) usually comes to the front once it answers
         # again; the system can also drop the request, so it is asked once more then.
         target_answers = None
@@ -738,6 +780,7 @@ def focus_window_detailed(pid: int) -> dict:
                     sfw_ret = bool(user32.SetForegroundWindow(hwnd))
                     success = _wait_until(in_front, 0.3)
 
+        final_fg = user32.GetForegroundWindow()
         return {
             **cancel_menu_mode(hwnd, target_tid),
             "success": success,
@@ -745,12 +788,15 @@ def focus_window_detailed(pid: int) -> dict:
             "path": "force-foreground",
             "fg_before_hwnd": fg_hwnd,
             "fg_before_tid": fg_tid,
+            "fg_before_process": fg_process,
             "fg_answers": fg_answers,
             "target_tid": target_tid,
             "target_answers": target_answers,
             "attach_fg_ok": attach_fg_ok,
+            "shell_flyout_closed": flyout_closed,
             "sfw_returned": sfw_ret,
-            "final_fg_hwnd": user32.GetForegroundWindow(),
+            "final_fg_hwnd": final_fg,
+            "final_fg_process": window_process(final_fg),
             "old_lock_timeout_ms": old_timeout.value,
         }
     finally:

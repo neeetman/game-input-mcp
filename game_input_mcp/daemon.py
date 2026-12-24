@@ -637,12 +637,14 @@ def _ensure_foreground(record: SessionRecord) -> dict | None:
     takes the foreground: it verifies, releases and fails closed as before.
     Whether a person uses the machine plays no part in any of this."""
     if record.focus_policy == "acquire_each":
-        if not win32.focus_window_detailed(record.pid).get("success"):
+        focus = win32.focus_window_detailed(record.pid)
+        if not focus.get("success"):
             return error_response(
                 "FOCUS_FAILED",
                 "Target window could not be focused",
                 retryable=True,
                 session_id=record.session_id,
+                focus=focus,
             )
         return None
     foreground = win32.get_foreground_hwnd()
