@@ -21,7 +21,7 @@ from pathlib import Path
 import win32security
 
 from . import config as config_module
-from . import guard, ipc, presence, stall, targets, win32
+from . import guard, ipc, presence, targets, win32
 from .capture import base as capture_base
 from .capture import service as capture_service
 from .capture import wgc as wgc_backend
@@ -1195,11 +1195,6 @@ def main() -> int:
         server.register(name, handler)
 
     server.start_slow_request_watch()
-    stall_dump = stall.StallDump(_log_path().with_name("stall.log"))
-    try:
-        stall_dump.start()
-    except OSError:  # a diagnostic must not keep the daemon from serving
-        log.exception("stall dump not armed")
 
     watchdog = Watchdog(SESSIONS, on_expire=_release_session)
     watchdog.start()

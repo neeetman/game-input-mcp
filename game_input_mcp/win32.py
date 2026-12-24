@@ -582,6 +582,9 @@ user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO
 user32.GetGUIThreadInfo.restype = wintypes.BOOL
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
+user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                                       wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
 
 
 def alt_unlock_events() -> list[tuple[int, int]]:
@@ -627,19 +630,45 @@ def cancel_menu_mode(hwnd: int, tid: int, *, wait_s: float = 0.25) -> dict:
     return {"menu_mode_before": before, "menu_mode_after": after}
 
 
+SW_RESTORE = 9
+SWP_SHOW_ON_TOP_ASYNC = 0x4000 | 0x0040 | 0x0010 | 0x0002 | 0x0001  # ASYNCWINDOWPOS SHOWWINDOW NOACTIVATE NOMOVE NOSIZE
+SMTO_ABORTIFHUNG = 0x0002
+
+
+def window_answers(hwnd: int, timeout_ms: int = 200) -> bool:
+    """Whether the window's thread handles messages right now (bounded wait)."""
+    return bool(user32.SendMessageTimeoutW(hwnd, 0, 0, 0, SMTO_ABORTIFHUNG, timeout_ms, None))
+
+
+def _wait_until(check, wait_s: float) -> bool:
+    deadline = time.monotonic() + wait_s
+    while not check():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
 def focus_window_detailed(pid: int) -> dict:
     """Bring the target window to foreground, return per-step diagnostics.
 
     Three layers of Windows focus-stealing defense, each defeated by a
     different trick (all required in worst case):
 
-      1. last-input rule         → self-press Alt via keybd_event so our
+      1. last-input rule         -> self-press Alt via keybd_event so our
                                     process holds the freshest input
                                     timestamp.
-      2. foreground lock timeout → SystemParametersInfo zero-out, restore
+      2. foreground lock timeout -> SystemParametersInfo zero-out, restore
                                     afterwards.
-      3. SetForegroundWindow ACL → AttachThreadInput borrows the current
+      3. SetForegroundWindow ACL -> AttachThreadInput borrows the current
                                     foreground thread's privilege.
+
+    Nothing here may wait for another window's thread without a limit: a game
+    that loads its level answers no message for seconds. A call that waited for
+    one also blocked thread creation in this process, and the interpreter starts
+    threads with its lock held, so the whole daemon stood still. So the window
+    is shown and raised asynchronously, the target's input queue is never
+    attached, and the foreground window's only when that window answers.
 
     Truth is always GetForegroundWindow() == hwnd at the end. SFW's
     return value is unreliable across animations / restore transitions.
@@ -648,11 +677,14 @@ def focus_window_detailed(pid: int) -> dict:
     if not hwnd:
         return {"success": False, "error": "no window for pid", "hwnd": 0}
 
-    SW_RESTORE = 9
-    SW_SHOW = 5
-    user32.ShowWindow(hwnd, SW_RESTORE)
+    def in_front() -> bool:
+        return user32.GetForegroundWindow() == hwnd
 
-    if user32.GetForegroundWindow() == hwnd:
+    user32.ShowWindowAsync(hwnd, SW_RESTORE)
+    if user32.IsIconic(hwnd):
+        _wait_until(lambda: not user32.IsIconic(hwnd), 1.0)
+
+    if in_front():
         return {"success": True, "hwnd": hwnd, "path": "already-foreground"}
 
     # Snapshot the system lock timeout and zero it out for the duration. No
@@ -661,9 +693,7 @@ def focus_window_detailed(pid: int) -> dict:
     user32.SystemParametersInfoW(
         SPI_GETFOREGROUNDLOCKTIMEOUT, 0, ctypes.byref(old_timeout), 0
     )
-    user32.SystemParametersInfoW(
-        SPI_SETFOREGROUNDLOCKTIMEOUT, 0, 0, 0
-    )
+    user32.SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, 0, 0)
 
     try:
         # Self-press Alt so we satisfy the "last received input" rule.
@@ -679,42 +709,34 @@ def focus_window_detailed(pid: int) -> dict:
         target_tid = user32.GetWindowThreadProcessId(hwnd, None)
         my_tid = kernel32.GetCurrentThreadId()
 
-        attached = []
-        attach_fg_ok = None
-        attach_tg_ok = None
-        if fg_tid and fg_tid != my_tid:
-            attach_fg_ok = bool(user32.AttachThreadInput(my_tid, fg_tid, True))
-            if attach_fg_ok:
-                attached.append(fg_tid)
-        if target_tid and target_tid != my_tid:
-            attach_tg_ok = bool(user32.AttachThreadInput(my_tid, target_tid, True))
-            if attach_tg_ok:
-                attached.append(target_tid)
+        user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_SHOW_ON_TOP_ASYNC)
+        sfw_ret = bool(user32.SetForegroundWindow(hwnd))
+        success = _wait_until(in_front, 0.3)
 
-        try:
-            user32.BringWindowToTop(hwnd)
-            user32.ShowWindow(hwnd, SW_SHOW)
-            sfw_ret = bool(user32.SetForegroundWindow(hwnd))
-        finally:
-            for tid in attached:
-                user32.AttachThreadInput(my_tid, tid, False)
-
-        final_fg = user32.GetForegroundWindow()
-        success = (final_fg == hwnd)
-        menu = cancel_menu_mode(hwnd, target_tid)
+        fg_answers = attach_fg_ok = None
+        if not success and fg_tid and fg_tid not in (my_tid, target_tid):
+            fg_answers = window_answers(fg_hwnd)
+            if fg_answers:
+                attach_fg_ok = bool(user32.AttachThreadInput(my_tid, fg_tid, True))
+                try:
+                    sfw_ret = bool(user32.SetForegroundWindow(hwnd))
+                finally:
+                    if attach_fg_ok:
+                        user32.AttachThreadInput(my_tid, fg_tid, False)
+                success = _wait_until(in_front, 0.3)
 
         return {
-            **menu,
+            **cancel_menu_mode(hwnd, target_tid),
             "success": success,
             "hwnd": hwnd,
             "path": "force-foreground",
             "fg_before_hwnd": fg_hwnd,
             "fg_before_tid": fg_tid,
+            "fg_answers": fg_answers,
             "target_tid": target_tid,
             "attach_fg_ok": attach_fg_ok,
-            "attach_target_ok": attach_tg_ok,
             "sfw_returned": sfw_ret,
-            "final_fg_hwnd": final_fg,
+            "final_fg_hwnd": user32.GetForegroundWindow(),
             "old_lock_timeout_ms": old_timeout.value,
         }
     finally:
