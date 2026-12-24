@@ -726,12 +726,17 @@ def focus_window_detailed(pid: int) -> dict:
                         user32.AttachThreadInput(my_tid, fg_tid, False)
                 success = _wait_until(in_front, 0.3)
 
-        # A target that is busy (loading) comes to the front once it answers again.
+        # A target that is busy (loading) usually comes to the front once it answers
+        # again; the system can also drop the request, so it is asked once more then.
         target_answers = None
         if not success:
             target_answers = window_answers(hwnd)
             if not target_answers:
-                success = _wait_until(in_front, BUSY_TARGET_WAIT_S)
+                _wait_until(lambda: in_front() or window_answers(hwnd, 50), BUSY_TARGET_WAIT_S)
+                success = _wait_until(in_front, 0.3)
+                if not success and window_answers(hwnd):
+                    sfw_ret = bool(user32.SetForegroundWindow(hwnd))
+                    success = _wait_until(in_front, 0.3)
 
         return {
             **cancel_menu_mode(hwnd, target_tid),

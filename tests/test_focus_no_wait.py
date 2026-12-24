@@ -10,11 +10,12 @@ BLOCKING = {"ShowWindow", "BringWindowToTop", "SendMessageW", "SetFocus", "SetAc
 
 
 class _FakeUser32:
-    def __init__(self, *, sfw_works_after: int, front_answers: bool = True, target_busy_for: int = 0) -> None:
+    def __init__(self, *, sfw_works_after: int, front_answers: bool = True, target_busy_for: int = 0, answers_after: int = 0) -> None:
         self.front = FRONT
         self.sfw_works_after = sfw_works_after
         self.front_answers = front_answers
         self.target_busy_for = target_busy_for
+        self.answers_after = answers_after
         self.calls: list[tuple] = []
 
     def __getattr__(self, name):
@@ -47,6 +48,9 @@ class _FakeUser32:
 
     def SendMessageTimeoutW(self, hwnd, *args):
         self.calls.append(("SendMessageTimeoutW", hwnd))
+        if hwnd == TARGET and self.answers_after:
+            self.answers_after -= 1
+            return 0
         return int(self.front_answers if hwnd == FRONT else not self.target_busy_for)
 
     def AttachThreadInput(self, mine, other, on):
@@ -100,3 +104,9 @@ def test_a_busy_target_gets_time_to_come_to_the_front(focus):
 def test_a_target_that_answers_but_stays_behind_fails_at_once(focus):
     out, _ = focus(sfw_works_after=99)
     assert not out["success"] and out["target_answers"] is True
+
+
+def test_a_target_that_answers_again_but_stays_behind_is_asked_once_more(focus):
+    out, fake = focus(sfw_works_after=3, answers_after=3)
+    assert out["success"] and out["target_answers"] is False
+    assert len(fake.named("SetForegroundWindow")) == 3
