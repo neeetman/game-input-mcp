@@ -633,6 +633,7 @@ def cancel_menu_mode(hwnd: int, tid: int, *, wait_s: float = 0.25) -> dict:
 SW_RESTORE = 9
 SWP_SHOW_ON_TOP_ASYNC = 0x4000 | 0x0040 | 0x0010 | 0x0002 | 0x0001  # ASYNCWINDOWPOS SHOWWINDOW NOACTIVATE NOMOVE NOSIZE
 SMTO_ABORTIFHUNG = 0x0002
+BUSY_TARGET_WAIT_S = 10.0  # well inside the client's 30 s read timeout
 
 
 def window_answers(hwnd: int, timeout_ms: int = 200) -> bool:
@@ -725,6 +726,13 @@ def focus_window_detailed(pid: int) -> dict:
                         user32.AttachThreadInput(my_tid, fg_tid, False)
                 success = _wait_until(in_front, 0.3)
 
+        # A target that is busy (loading) comes to the front once it answers again.
+        target_answers = None
+        if not success:
+            target_answers = window_answers(hwnd)
+            if not target_answers:
+                success = _wait_until(in_front, BUSY_TARGET_WAIT_S)
+
         return {
             **cancel_menu_mode(hwnd, target_tid),
             "success": success,
@@ -734,6 +742,7 @@ def focus_window_detailed(pid: int) -> dict:
             "fg_before_tid": fg_tid,
             "fg_answers": fg_answers,
             "target_tid": target_tid,
+            "target_answers": target_answers,
             "attach_fg_ok": attach_fg_ok,
             "sfw_returned": sfw_ret,
             "final_fg_hwnd": user32.GetForegroundWindow(),

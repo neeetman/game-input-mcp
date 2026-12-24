@@ -10,10 +10,11 @@ BLOCKING = {"ShowWindow", "BringWindowToTop", "SendMessageW", "SetFocus", "SetAc
 
 
 class _FakeUser32:
-    def __init__(self, *, sfw_works_after: int, front_answers: bool = True) -> None:
+    def __init__(self, *, sfw_works_after: int, front_answers: bool = True, target_busy_for: int = 0) -> None:
         self.front = FRONT
         self.sfw_works_after = sfw_works_after
         self.front_answers = front_answers
+        self.target_busy_for = target_busy_for
         self.calls: list[tuple] = []
 
     def __getattr__(self, name):
@@ -25,7 +26,15 @@ class _FakeUser32:
         return call
 
     def GetForegroundWindow(self):
+        if self.target_busy_for and self.probed_target:
+            self.target_busy_for -= 1
+            if not self.target_busy_for:
+                self.front = TARGET
         return self.front
+
+    @property
+    def probed_target(self):
+        return ("SendMessageTimeoutW", TARGET) in self.calls
 
     def GetWindowThreadProcessId(self, hwnd, ref):
         return hwnd * 100
@@ -38,7 +47,7 @@ class _FakeUser32:
 
     def SendMessageTimeoutW(self, hwnd, *args):
         self.calls.append(("SendMessageTimeoutW", hwnd))
-        return int(self.front_answers)
+        return int(self.front_answers if hwnd == FRONT else not self.target_busy_for)
 
     def AttachThreadInput(self, mine, other, on):
         self.calls.append(("AttachThreadInput", other, on))
@@ -81,3 +90,13 @@ def test_the_lock_timeout_is_set_without_a_broadcast(focus):
     _, fake = focus(sfw_works_after=1)
     sets = [c for c in fake.named("SystemParametersInfoW") if c[1] == win32.SPI_SETFOREGROUNDLOCKTIMEOUT]
     assert [c[-1] for c in sets] == [0, 0]
+
+
+def test_a_busy_target_gets_time_to_come_to_the_front(focus):
+    out, _ = focus(sfw_works_after=99, target_busy_for=3)
+    assert out["success"] and out["target_answers"] is False
+
+
+def test_a_target_that_answers_but_stays_behind_fails_at_once(focus):
+    out, _ = focus(sfw_works_after=99)
+    assert not out["success"] and out["target_answers"] is True

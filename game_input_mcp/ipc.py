@@ -22,6 +22,7 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+import queue
 import struct
 import threading
 import time
@@ -271,8 +272,53 @@ def format_thread_stacks() -> str:
     return "\n".join(parts)
 
 
+class WorkerPool:
+    """Threads that stay, so that a request does not start one.
+
+    The interpreter starts a thread with its lock held. When the system is slow
+    to create one (seen for seconds around a focus change), the whole process
+    stands still. A thread is started only when every worker is busy.
+    """
+
+    def __init__(self, target: Callable[[Any], None], size: int = 8) -> None:
+        self._target = target
+        self._size = size
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._free = 0  # workers without a job, less the jobs still in the queue
+
+    def start(self) -> None:
+        for _ in range(self._size):
+            self._add_worker()
+
+    def _add_worker(self) -> None:
+        with self._lock:
+            self._free += 1
+        threading.Thread(target=self._run, name="pipe-worker", daemon=True).start()
+
+    def submit(self, item: Any) -> None:
+        with self._lock:
+            short = self._free <= 0
+        if short:
+            self._add_worker()
+        with self._lock:
+            self._free -= 1
+        self._jobs.put(item)
+
+    def _run(self) -> None:
+        while True:
+            item = self._jobs.get()
+            try:
+                self._target(item)
+            except Exception:  # noqa: BLE001 - a worker outlives its request
+                log.exception("request worker failed")
+            finally:
+                with self._lock:
+                    self._free += 1
+
+
 class Server:
-    """Multi-instance named-pipe server. Each ConnectNamedPipe spawns a worker
+    """Multi-instance named-pipe server. Each connection goes to a pooled worker
     thread that handles one request and disconnects.
 
     The daemon process owns one Server instance and registers handlers via
@@ -325,6 +371,8 @@ class Server:
         # only instance first: for that moment the pipe name did not exist, and a client
         # opening it got ERROR_FILE_NOT_FOUND ("daemon not found") from a running daemon.
         # Rapid back-to-back calls (a roam's look calibration) hit it mid-capture.
+        workers = WorkerPool(self._handle_one)
+        workers.start()
         pipe = listening_instance()
         while not self._stop.is_set():
             try:
@@ -334,8 +382,7 @@ class Server:
                 pipe = listening_instance()
                 continue
             connected, pipe = pipe, listening_instance()
-            t = threading.Thread(target=self._handle_one, args=(connected,), daemon=True)
-            t.start()
+            workers.submit(connected)
         win32file.CloseHandle(pipe)
 
     def _handle_one(self, pipe) -> None:

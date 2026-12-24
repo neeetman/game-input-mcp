@@ -78,19 +78,22 @@ def test_server_creates_the_next_instance_before_handing_one_off(monkeypatch):
     def close(h):
         live.discard(h)
 
-    class Thread:
-        def __init__(self, target, args, daemon):
-            self.args = args
+    class Workers:
+        def __init__(self, target):
+            pass
 
         def start(self):
+            pass
+
+        def submit(self, h):
             # the worker runs, and closes its instance, at once
-            handed.append(self.args[0])
-            assert len(live) >= 2, f"only {live} live when handing off {self.args[0]}"
-            close(self.args[0])
+            handed.append(h)
+            assert len(live) >= 2, f"only {live} live when handing off {h}"
+            close(h)
 
     monkeypatch.setattr(ipc.win32pipe, "CreateNamedPipe", create)
     monkeypatch.setattr(ipc.win32pipe, "ConnectNamedPipe", connect)
     monkeypatch.setattr(ipc.win32file, "CloseHandle", close)
-    monkeypatch.setattr(ipc.threading, "Thread", Thread)
+    monkeypatch.setattr(ipc, "WorkerPool", Workers)
     server.serve_forever(None)
     assert handed == [1, 2, 3] and live == set()
