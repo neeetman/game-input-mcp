@@ -21,7 +21,7 @@ from pathlib import Path
 import win32security
 
 from . import config as config_module
-from . import guard, ipc, presence, targets, win32
+from . import guard, ipc, observe, presence, targets, win32
 from .capture import base as capture_base
 from .capture import service as capture_service
 from .capture import wgc as wgc_backend
@@ -45,7 +45,9 @@ from .models import Rect, TargetInfo, error_response, ok_response
 log = logging.getLogger("game-input-daemon")
 
 FRAME_CACHE = FrameCache()
-SESSIONS = SessionRegistry()
+#: A session that holds nothing outlives its lease by this much (see SessionRegistry).
+IDLE_LINGER_S = 600.0
+SESSIONS = SessionRegistry(idle_linger_s=IDLE_LINGER_S)
 # Replaced by config_module.load() in main(); defaults keep tests hermetic.
 CONFIG = config_module.Config()
 PRESENCE = presence.PresenceMonitor(win32.last_input_tick, win32.tick_count)
@@ -191,13 +193,18 @@ def _h_set_window_geometry(p: dict) -> dict:
     )
 
 
+def _capture_backend(p: dict) -> str:
+    backend = str(p.get("backend", "auto"))
+    if backend.strip().lower() == "auto":
+        backend = CONFIG.capture_backend  # daemon-level default, "auto" unless configured
+    return backend
+
+
 def _h_capture(p: dict) -> dict:
     _, error = _resolve_target(p)
     if error is not None:
         return error
-    backend = str(p.get("backend", "auto"))
-    if backend.strip().lower() == "auto":
-        backend = CONFIG.capture_backend  # daemon-level default, "auto" unless configured
+    backend = _capture_backend(p)
     return capture_service.capture_target(
         target=p.get("target", p.get("pid")),
         region=p.get("region"),
@@ -607,6 +614,7 @@ def _resolve_session(p: dict) -> tuple[SessionRecord | None, dict | None]:
             reason=record.reason,
             status=record.status,
         )
+    SESSIONS.heartbeat(record.session_id)  # the caller is alive: any call renews the lease
     return record, None
 
 
@@ -936,6 +944,98 @@ def _h_mouse_move_relative(p: dict) -> dict:
     return result
 
 
+# === Act and observe ===========================================================
+
+_observe_clock = time.monotonic
+_observe_sleep = time.sleep
+
+
+def _h_act(p: dict) -> dict:
+    """Run a few one-shot actions, wait for the screen to answer, return one frame.
+
+    Everything is checked before the first action is sent, and the first action
+    that fails ends the list. The frame is taken either way: after a failure the
+    caller needs to see where it stands."""
+    target, error = _resolve_target(p)
+    if error is not None:
+        return error
+    try:
+        steps = observe.plan(p.get("actions") or [], p.get("frame_id"))
+        gap_ms = float(p.get("gap_ms", 150))
+        timeout_ms = float(p.get("timeout_ms", 3000))
+        change_timeout_ms = float(p.get("change_timeout_ms", 1000))
+        if not 0 <= gap_ms <= observe.MAX_WAIT_MS:
+            raise ValueError(f"gap_ms must be in [0, {observe.MAX_WAIT_MS}]")
+        if not 0 <= timeout_ms <= observe.MAX_TIMEOUT_MS:
+            raise ValueError(f"timeout_ms must be in [0, {observe.MAX_TIMEOUT_MS}]")
+    except (TypeError, ValueError) as exc:
+        return error_response("INVALID_ACTIONS", str(exc))
+
+    where = _target_param(p)
+    # Keep to this process: a title or exe may match another window later on.
+    where = where if isinstance(where, dict) and where.get("hwnd") is not None else {"pid": target.pid}
+    backend = _capture_backend(p)
+
+    def grab():
+        image = capture_service.grab_image(
+            where, backend=backend, timeout_ms=CONFIG.capture_timeout_ms, wgc_first=CONFIG.auto_wgc_first
+        )
+        return observe.probe(image) if image is not None else None
+
+    before = grab()
+    done, failure = 0, None
+    warnings: list[dict] = []
+    for index, (method, params) in enumerate(steps):
+        if index and gap_ms:
+            _observe_sleep(gap_ms / 1000.0)
+        if method == "wait":
+            _observe_sleep(float(params["ms"]) / 1000.0)
+            done += 1
+            continue
+        try:
+            result = HANDLERS[method]({**params, "target": where, "pid": target.pid})
+        except Exception as exc:  # noqa: BLE001 - report it with the frame
+            log.exception("act: %s failed", method)
+            result = error_response("ACTION_FAILED", f"{type(exc).__name__}: {exc}")
+        warnings.extend(result.get("warnings") or [])
+        if not result.get("success"):
+            failure = {
+                "index": index,
+                "error_code": result.get("error_code", "ACTION_FAILED"),
+                "message": result.get("message", f"{method} was not sent in full"),
+                "details": result.get("details"),
+            }
+            break
+        done += 1
+
+    settled = observe.wait_settled(
+        grab,
+        before,
+        timeout_ms=timeout_ms,
+        change_timeout_ms=min(change_timeout_ms, timeout_ms),
+        clock=_observe_clock,
+        sleep=_observe_sleep,
+    )
+    response = {
+        "success": failure is None,
+        "actions_done": done,
+        "changed": settled.changed,
+        "settled": settled.settled,
+        "waited_ms": settled.waited_ms,
+        "capture": _h_capture({"target": where, "backend": backend, "max_width": p.get("max_width", 1920)}),
+    }
+    if failure is not None:
+        response.update(
+            error_code=failure["error_code"],
+            message=f"action {failure['index']} failed: {failure['message']}",
+            retryable=False,
+            details=failure,
+        )
+    if warnings:
+        response["warnings"] = warnings
+    return response
+
+
 def _h_launch_process(p: dict) -> dict:
     """Spawn a local executable on WinSta0\\Default as an independent process and return its PID."""
     raw_exe = p.get("exe")
@@ -1050,6 +1150,7 @@ HANDLERS = {
     "run_timeline": _h_run_timeline,
     "abort_timeline": _h_abort_timeline,
     "mouse_move_relative": _h_mouse_move_relative,
+    "act": _h_act,
     "launch_process": _h_launch_process,
 }
 
@@ -1112,7 +1213,7 @@ _STARTED_AT = time.time()
 
 def _h_daemon_status(p: dict) -> dict:
     """Who serves the pipe and what it holds, so a restart can see what it would break."""
-    live = SESSIONS.live_records()
+    live = SESSIONS.in_use()
     return ok_response(
         pid=os.getpid(),
         started_at=_STARTED_AT,
@@ -1123,6 +1224,18 @@ def _h_daemon_status(p: dict) -> dict:
 
 
 HANDLERS["daemon_status"] = _h_daemon_status
+
+
+def _prune_frames_forever(first_s: float = 60.0, every_s: float = 3600.0) -> None:
+    time.sleep(first_s)
+    while True:
+        try:
+            removed = FRAME_CACHE.prune(pause_s=0.002)
+            if removed:
+                log.info("removed %d captured frames past their retention", removed)
+        except Exception:  # noqa: BLE001 - the next round tries again
+            log.exception("pruning captured frames failed")
+        time.sleep(every_s)
 
 
 def _single_instance():
@@ -1191,6 +1304,8 @@ def main() -> int:
     # Every SendInput/keybd_event from here on is attributed to us, not the user.
     win32.set_injection_hook(PRESENCE.injecting)
     wgc_backend.configure(idle_ttl_s=CONFIG.wgc_idle_ttl_s)
+    FRAME_CACHE.retain_s = CONFIG.frame_retain_days * 86400 or None
+    threading.Thread(target=_prune_frames_forever, name="frame-prune", daemon=True).start()
 
     server = ipc.Server()
     for name, handler in HANDLERS.items():

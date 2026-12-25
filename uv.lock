@@ -276,7 +276,7 @@ wgc = [
 [package.metadata]
 requires-dist = [
     { name = "dxcam", marker = "sys_platform == 'win32'", specifier = ">=0.3.0" },
-    { name = "mcp", specifier = ">=1.0.0" },
+    { name = "mcp", specifier = ">=1.10.0" },
     { name = "mss", marker = "sys_platform == 'win32'", specifier = ">=9.0.0" },
     { name = "pillow", specifier = ">=10.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },

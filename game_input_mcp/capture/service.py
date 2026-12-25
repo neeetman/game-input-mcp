@@ -174,6 +174,22 @@ def _make_thumb(image: Image.Image, thumb_width: int | None) -> Image.Image | No
     return image.resize((int(thumb_width), height), Image.LANCZOS)
 
 
+def grab_image(
+    target: int | dict, *, backend: str = "auto", timeout_ms: int | None = None, wgc_first: bool = False
+) -> Image.Image | None:
+    """The target's client area now, without storing a frame or touching the
+    frame history. None while there is no picture to be had."""
+    try:
+        resolved = targets.resolve_target(target)
+        if resolved is None or resolved.is_minimized:
+            return None
+        rect = resolved.client_rect_screen
+        return _capture_with_escalation(resolved, rect, backend, timeout_ms, wgc_first)[0].image
+    except Exception as exc:  # noqa: BLE001 - a probe: the capture that follows reports the error
+        log.warning("probe grab failed: %s", exc)
+        return None
+
+
 def capture_target(
     target: int | dict,
     *,

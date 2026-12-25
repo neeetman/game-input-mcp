@@ -86,8 +86,13 @@ class Edge:
 class SessionRegistry:
     """Thread-safe registry of live sessions keyed by session id."""
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic, *, idle_linger_s: float = 0.0) -> None:
+        """``idle_linger_s``: how long a session that holds nothing stays usable
+        past its lease. The lease exists to release held input when a caller
+        dies; with nothing held there is nothing to release, and a caller that
+        thinks for a minute between two calls only lost its session."""
         self._clock = clock
+        self._idle_linger_s = idle_linger_s
         self._lock = threading.RLock()
         self._records: dict[str, SessionRecord] = {}
 
@@ -97,6 +102,18 @@ class SessionRegistry:
 
     def now(self) -> float:
         return self._clock()
+
+    def lapsed(self, record: SessionRecord) -> bool:
+        """Past its lease with nothing held: still usable by its owner, in nobody's way."""
+        now = self._clock()
+        busy = record.busy_until is not None and now < record.busy_until
+        return (
+            record.live
+            and not busy
+            and not record.held_keys
+            and not record.held_buttons
+            and (now - record.last_heartbeat) * 1000.0 > record.lease_ms
+        )
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -121,7 +138,7 @@ class SessionRegistry:
             for record in list(self._records.values()):
                 if record.hwnd != hwnd:
                     continue
-                if record.live and not takeover:
+                if record.live and not takeover and not self.lapsed(record):
                     raise SessionExists(record)
                 # Expired sessions never block; live ones are taken over.
                 if record.live:
@@ -171,6 +188,11 @@ class SessionRegistry:
         with self._lock:
             return sum(1 for r in self._records.values() if r.live)
 
+    def in_use(self) -> list[SessionRecord]:
+        """Live sessions that a restart would take from somebody."""
+        with self._lock:
+            return [r for r in self._records.values() if r.live and not self.lapsed(r)]
+
     def live_records(self) -> list[SessionRecord]:
         with self._lock:
             return [r for r in self._records.values() if r.live]
@@ -188,7 +210,10 @@ class SessionRegistry:
                     continue
                 reason = None
                 busy = record.busy_until is not None and now < record.busy_until
-                if not busy and (now - record.last_heartbeat) * 1000.0 > record.lease_ms:
+                lease_s = record.lease_ms / 1000.0
+                if not record.held_keys and not record.held_buttons:
+                    lease_s = max(lease_s, self._idle_linger_s)
+                if not busy and now - record.last_heartbeat > lease_s:
                     reason = "lease_expired"
                 else:
                     for entry in list(record.held_keys.values()) + list(record.held_buttons.values()):

@@ -36,6 +36,8 @@ class Config:
     # to them when wgc is not installed or fails). Off until it has soaked.
     auto_wgc_first: bool = False
     allow_window_mutation: bool = False
+    # Captured frames are deleted after this many days; 0 keeps them for ever.
+    frame_retain_days: float = 7.0
 
 
 def default_config_path() -> Path:
@@ -96,6 +98,7 @@ _CONVERTERS = {
     "wgc_idle_ttl_s": _positive_float,
     "auto_wgc_first": _boolean,
     "allow_window_mutation": _boolean,
+    "frame_retain_days": _positive_float,
 }
 
 
