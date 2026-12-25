@@ -18,7 +18,7 @@ Every tool that acts on a window takes `target` or, shorter, `pid`.
   `allow_window_mutation`; refuses minimized, maximized and fullscreen windows.
 - `capture(target, region?, scope?, backend?, max_width?, show?)` - look at the
   target: returns the picture itself, its `frame_id` and `image_path`.
-- `act(actions, target, frame_id?, timeout_ms?, gap_ms?, max_width?)` - click, press
+- `act(actions, target, frame_id?, timeout_ms?, change_timeout_ms?, gap_ms?, max_width?)` - click, press
   keys or type, wait until the screen has answered and stands still, and return the
   new picture. One call in place of click + sleep + capture.
 - `focus_target(target)` / `focus_window(pid)` - bring the target foreground. The result names the process in front before and after (`fg_before_process`, `final_fg_process`). An open Windows search box or start menu (SearchHost, StartMenuExperienceHost, ShellExperienceHost) that refuses to give way is closed with one Escape (`shell_flyout_closed`); no other program's window gets that key. With text in the search box the first Escape only clears the text: the call fails and the next one closes the box.
@@ -55,7 +55,8 @@ act([{"op": "click", "x": 640, "y": 360}], pid=<game-pid>, frame_id="<frame_id>"
 The daemon converts picture pixels to the screen whatever `max_width` scaled, so do
 not convert by hand. `act` returns the next picture and `frame_id` with two flags:
 `changed` (false: the input had no visible effect) and `settled` (false: still moving
-at `timeout_ms`, normal for a menu over a live scene). `act([])` only waits and looks.
+at `timeout_ms`, normal for a menu over a live scene). `act([])` only waits and looks;
+raise `change_timeout_ms` (default 1000) with `timeout_ms` to sit out a loading screen.
 All actions are checked before the first is sent; the first failure ends the list,
 and the picture is returned either way. `mouse_click(..., scope="capture",
 frame_id=...)` is the same click without the picture.

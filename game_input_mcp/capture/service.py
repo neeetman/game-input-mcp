@@ -186,7 +186,7 @@ def grab_image(
         rect = resolved.client_rect_screen
         return _capture_with_escalation(resolved, rect, backend, timeout_ms, wgc_first)[0].image
     except Exception as exc:  # noqa: BLE001 - a probe: the capture that follows reports the error
-        log.info("probe grab failed: %s", exc)
+        log.warning("probe grab failed: %s", exc)
         return None
 
 

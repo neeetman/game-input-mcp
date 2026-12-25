@@ -124,6 +124,7 @@ def act(
     target: Target | int | None = None,
     frame_id: str | None = None,
     timeout_ms: int = 3000,
+    change_timeout_ms: int = 1000,
     gap_ms: int = 150,
     max_width: int = 1920,
     pid: int | None = None,
@@ -141,8 +142,9 @@ def act(
       {"op": "drag", "from_x": 1, "from_y": 1, "to_x": 9, "to_y": 9}
       {"op": "wait", "ms": 500}
     frame_id: from the last capture or act. Without it x/y are client-area pixels.
-    actions=[] only waits for the screen to stand still and looks, e.g. on a loading
-    screen with timeout_ms up to 20000.
+    actions=[] only waits and looks. To sit out a still loading screen, set both
+    timeout_ms and change_timeout_ms (at most 20000): it returns once the screen has
+    changed and stands still, or after change_timeout_ms if it never changes.
 
     Returns the new picture and frame_id, plus changed (false: the input had no
     visible effect) and settled (false: still moving at timeout_ms, normal over a
@@ -156,6 +158,7 @@ def act(
         actions=actions,
         frame_id=frame_id,
         timeout_ms=timeout_ms,
+        change_timeout_ms=change_timeout_ms,
         gap_ms=gap_ms,
         max_width=max_width,
         read_timeout_s=(observe.duration_ms(actions) + timeout_ms + gap_ms * len(actions)) / 1000.0

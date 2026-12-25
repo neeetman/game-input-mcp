@@ -197,3 +197,27 @@ def test_act_from_an_older_daemon_or_a_closed_window(daemon_says) -> None:
     assert server.act([], pid=2)["error"] == "unknown method: act"
     daemon_says({"success": True, "changed": True, "capture": {"success": False, "error_code": "TARGET_NOT_FOUND"}})
     assert server.act([], pid=2)["capture"]["error_code"] == "TARGET_NOT_FOUND"
+
+
+@pytest.mark.parametrize("where", [{"hwnd": 1}, {"title": "Game"}])
+def test_a_window_named_without_a_pid_reaches_the_input(where, monkeypatch) -> None:
+    from game_input_mcp import daemon, guard
+    from game_input_mcp.models import Rect, TargetInfo
+
+    seen, sent = [], []
+    target = TargetInfo(hwnd=1, pid=2, title="Game", window_rect=Rect(0, 0, 100, 100),
+                        client_rect_screen=Rect(0, 0, 100, 100), client_size=(100, 100),
+                        client_screen_origin=(0, 0), dpi=96, is_foreground=True)
+    monkeypatch.setattr(server, "_call", lambda method, **params: daemon.HANDLERS[method](params))
+    monkeypatch.setattr(daemon.targets, "resolve_target", lambda t: seen.append(t) or target)
+    monkeypatch.setattr(daemon, "_activate_target", lambda t, activate, settle: sent.append(t.pid))
+    monkeypatch.setattr(guard, "gate_foreground", lambda *a, **k: guard.Outcome())
+    for name in ("send_mouse_click", "send_mouse_drag", "send_mouse_wheel", "send_keys"):
+        monkeypatch.setattr(daemon.win32, name, lambda *a, **k: True, raising=False)
+    monkeypatch.setattr(daemon.win32, "get_foreground_hwnd", lambda: 1)
+
+    assert server.mouse_click(1, 2, target=where)["success"]
+    assert server.mouse_drag(1, 2, 3, 4, target=where)["success"]
+    assert server.send_keys("a", target=where)["success"]
+    assert seen and all(t == where for t in seen)
+    assert set(sent) <= {2}
