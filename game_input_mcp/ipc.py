@@ -219,6 +219,23 @@ log = logging.getLogger("game-input-daemon.ipc")
 SLOW_REQUEST_S = 3.0
 
 
+def expected_duration_s(method: str, params: dict) -> float:
+    """How long a request is meant to run, so that only the excess counts as slow."""
+    try:
+        if method == "run_timeline":
+            return max(0.0, float(params.get("total_ms") or 0)) / 1000.0
+        if method == "mouse_move_relative":
+            return max(0.0, float(params.get("duration_ms") or 0)) / 1000.0
+        if method == "act":
+            actions = params.get("actions") or []
+            total = float(params.get("timeout_ms", 3000)) + float(params.get("gap_ms", 150)) * len(actions)
+            total += sum(float(a.get("ms") or 0) + float(a.get("hold_ms") or 0) for a in actions)
+            return max(0.0, total) / 1000.0
+    except (TypeError, ValueError, AttributeError):
+        pass  # malformed: the handler refuses it at once
+    return 0.0
+
+
 class SlowRequestTracer:
     """Which requests are in flight and for how long.
 
@@ -232,30 +249,30 @@ class SlowRequestTracer:
         self._clock = clock
         self._lock = threading.Lock()
         self._ids = itertools.count(1)
-        self._open: dict[int, tuple[str, float]] = {}
+        self._open: dict[int, tuple[str, float, float]] = {}  # method, started, expected seconds
         self._reported: set[int] = set()
 
-    def begin(self, method: str) -> int:
+    def begin(self, method: str, expected_s: float = 0.0) -> int:
         token = next(self._ids)
         with self._lock:
-            self._open[token] = (method, self._clock())
+            self._open[token] = (method, self._clock(), expected_s)
         return token
 
     def end(self, token: int) -> tuple[str, float] | None:
         """(method, seconds) when the request ran past the threshold, else None."""
         with self._lock:
-            method, started = self._open.pop(token)
+            method, started, expected = self._open.pop(token)
             self._reported.discard(token)
         took = self._clock() - started
-        return (method, took) if took >= self.threshold_s else None
+        return (method, took) if took - expected >= self.threshold_s else None
 
     def overdue(self) -> list[tuple[str, float]]:
         """Requests past the threshold that were not reported yet."""
         now = self._clock()
         out = []
         with self._lock:
-            for token, (method, started) in self._open.items():
-                if token not in self._reported and now - started >= self.threshold_s:
+            for token, (method, started, expected) in self._open.items():
+                if token not in self._reported and now - started - expected >= self.threshold_s:
                     self._reported.add(token)
                     out.append((method, now - started))
         return out
@@ -423,7 +440,7 @@ class Server:
         handler = self._handlers.get(method)
         if handler is None:
             return {"id": req_id, "ok": False, "error": f"unknown method: {method}"}
-        token = self._tracer.begin(str(method))
+        token = self._tracer.begin(str(method), expected_duration_s(str(method), params))
         try:
             result = handler(params)
             return {"id": req_id, "ok": True, "result": result}

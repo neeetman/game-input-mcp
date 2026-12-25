@@ -6,6 +6,8 @@ elevated Win32 `SendInput` daemon.
 
 ## Tools
 
+Every tool that acts on a window takes `target` or, shorter, `pid`.
+
 - `list_targets()` - list visible candidate game windows.
 - `get_target_info(target)` - resolve the target and return window, client, DPI,
   monitor, exe, foreground metadata and the user `presence`. A target is
@@ -14,8 +16,11 @@ elevated Win32 `SendInput` daemon.
 - `set_window_geometry(target, client_size?, position?)` - resize the client area
   and/or move a windowed game. Off unless the daemon sets
   `allow_window_mutation`; refuses minimized, maximized and fullscreen windows.
-- `capture(target, region?, scope?, backend?, max_width?)` - capture target
-  pixels and return `frame_id`, `image_path`, and geometry metadata.
+- `capture(target, region?, scope?, backend?, max_width?, show?)` - look at the
+  target: returns the picture itself, its `frame_id` and `image_path`.
+- `act(actions, target, frame_id?, timeout_ms?, gap_ms?, max_width?)` - click, press
+  keys or type, wait until the screen has answered and stands still, and return the
+  new picture. One call in place of click + sleep + capture.
 - `focus_target(target)` / `focus_window(pid)` - bring the target foreground. The result names the process in front before and after (`fg_before_process`, `final_fg_process`). An open Windows search box or start menu (SearchHost, StartMenuExperienceHost, ShellExperienceHost) that refuses to give way is closed with one Escape (`shell_flyout_closed`); no other program's window gets that key. With text in the search box the first Escape only clears the text: the call fails and the next one closes the box.
 - `mouse_click(..., scope="capture", frame_id=...)`
 - `mouse_drag(..., scope="capture", frame_id=...)`
@@ -25,7 +30,7 @@ elevated Win32 `SendInput` daemon.
 - `tap_key(target, key, mode="scancode")`
 - `hotkey(target, keys, mode="vk")`
 - `type_text(target, text)` - foreground text entry helper.
-- `send_keys(pid, keys)` - compatibility text/key sequence helper.
+- `send_keys(keys, pid)` - compatibility text/key sequence helper.
 - `get_window_info(pid)` - compatibility window metadata helper.
 - `input_session_open(target, lease_ms?, focus?, max_hold_ms?, takeover?)` -
   open a daemon-owned input session for continuous control.
@@ -33,26 +38,31 @@ elevated Win32 `SendInput` daemon.
   multi-key state change in one `SendInput` batch.
 - `input_session_heartbeat(session_id)` / `input_session_state(session_id)` /
   `input_session_close(session_id)`.
-- `run_timeline(session_id, events, total_ms, allow_dangling?)` - daemon-executed
-  scheduled edges with per-batch `qpc_ns`; `abort_timeline(session_id)`.
+- `run_timeline(session_id, events, total_ms?, allow_dangling?, verbose?)` - daemon-executed
+  scheduled edges; returns a summary, `verbose=true` adds the per-batch log with `qpc_ns`; `abort_timeline(session_id)`.
 - `mouse_move_relative(session_id, dx, dy, duration_ms?, rate_hz?)` - relative
   mouse motion (camera look) with a constant counts/s profile.
 
 ## Capture-To-Click Flow
 
-1. Call `capture({"pid": <game-pid>})`.
-2. Inspect the returned PNG at `image_path`.
-3. Click an image pixel using the returned frame:
+1. Call `capture({"pid": <game-pid>})`; the picture comes back in the result.
+2. Click a pixel of that picture, naming its frame:
 
 ```python
-mouse_click(
-    pid=<game-pid>,
-    x=640,
-    y=360,
-    scope="capture",
-    frame_id="<frame_id>",
-)
+act([{"op": "click", "x": 640, "y": 360}], pid=<game-pid>, frame_id="<frame_id>")
 ```
+
+The daemon converts picture pixels to the screen whatever `max_width` scaled, so do
+not convert by hand. `act` returns the next picture and `frame_id` with two flags:
+`changed` (false: the input had no visible effect) and `settled` (false: still moving
+at `timeout_ms`, normal for a menu over a live scene). `act([])` only waits and looks.
+All actions are checked before the first is sent; the first failure ends the list,
+and the picture is returned either way. `mouse_click(..., scope="capture",
+frame_id=...)` is the same click without the picture.
+
+A frame can be clicked on for 10 minutes. The window's position, size and DPI are
+checked at the click (`FRAME_GEOMETRY_CHANGED`), but not whether the game shows
+another screen by now: capture again if it may.
 
 ## Architecture
 
@@ -64,9 +74,15 @@ MCP client -> game_input_mcp.server -> named pipe -> game_input_mcp.daemon
 ```
 
 The pipe name is scoped to the current user SID and the daemon keeps a
-file-backed frame cache under the user's local app data directory. Capture
-responses return paths and metadata instead of embedding image bytes in the
-MCP response.
+file-backed frame cache under the user's local app data directory. The daemon
+answers with paths and full metadata, which is what `game_input_mcp.client`
+returns to scripts. The MCP server (`present.py`) turns that into what a model
+needs: the picture as JPEG and a short result. The full metadata stays in the
+`.json` next to `image_path`.
+
+Frames carry `retain_until` and are deleted `frame_retain_days` after they were
+taken, so copy a picture that is evidence. Frames written before this field
+existed are never deleted automatically.
 
 ## Capture Backends
 
@@ -99,16 +115,13 @@ first capture costs ~0.3-1 s and later ones ~0.1 s.
 Errors: `CAPTURE_BACKEND_UNAVAILABLE` (e.g. `wgc` without the package),
 `CAPTURE_TIMEOUT`, `CAPTURE_REGION_UNSUPPORTED`.
 
-Every capture also returns `frame_hash`, `hdr` (`display_hdr`, `auto_hdr`) and
+The daemon's answer and the metadata file also hold `frame_hash`, `hdr` (`display_hdr`, `auto_hdr`) and
 `timing`: `capture_qpc_ns` (when the frame was handed over) and, for `wgc`,
 `frame_qpc_ns` (when the OS composed it). Both are on the same QPC clock as the
 `qpc_ns` of input edges, so a frame can be placed between two key events.
 
-`capture(..., thumb_width=480)` also writes a small copy of the same frame
-(`thumb_path`, `thumb{width,height,scale}`) that is cheap to look at. It shares the
-`frame_id`; click on it with `scope="normalized"` (fractions of the image) or keep
-using the full image with `scope="capture"`. No thumbnail is written unless it
-would be smaller than the returned image.
+Clients of the daemon can pass `thumb_width=480` to get a small copy of the same frame
+as well (`thumb_path`, `thumb{width,height,scale}`), under the same `frame_id`.
 
 ## Input Safety
 
@@ -187,13 +200,14 @@ python -m game_input_mcp.install --restart
 | `wgc_idle_ttl_s` | seconds | `5` |
 | `auto_wgc_first` | bool: `auto` tries `wgc` before the screen backends | `false` |
 | `allow_window_mutation` | bool: enables `set_window_geometry` | `false` |
+| `frame_retain_days` | days a captured frame is kept; `0` keeps it for ever | `7` |
 
 ## Coordinate Scopes
 
 - `screen` - absolute desktop pixel coordinates.
 - `client` - target window client-area coordinates.
 - `capture` - pixel coordinates in the image returned by `capture(...)`.
-- `normalized` - 0.0-1.0 coordinates against the captured frame.
+- `normalized` - 0.0-1.0 coordinates against the captured frame (daemon clients only).
 - `framebuffer` - deprecated alias kept for older pid-based callers.
 
 When a mouse call includes `frame_id`, the daemon loads frame metadata from the
@@ -205,10 +219,10 @@ cache and maps `capture` coordinates back to screen coordinates before calling
 Use scan-code controls for game actions:
 
 ```python
-key_down({"pid": <game-pid>}, "w", mode="scancode")
-key_up({"pid": <game-pid>}, "w", mode="scancode")
-tap_key({"pid": <game-pid>}, "space", mode="scancode")
-hotkey({"pid": <game-pid>}, ["ctrl", "s"], mode="vk")
+key_down({"pid": <game-pid>}, key="w", mode="scancode")
+key_up({"pid": <game-pid>}, key="w", mode="scancode")
+tap_key({"pid": <game-pid>}, key="space", mode="scancode")
+hotkey({"pid": <game-pid>}, keys=["ctrl", "s"], mode="vk")
 ```
 
 Supported scan-code names include `w`, `a`, `s`, `d`, `space`, `shift`,
@@ -221,18 +235,22 @@ W for seconds while pulsing other keys. Sessions move the held state into the
 elevated daemon:
 
 ```python
-s = input_session_open({"pid": <game-pid>}, lease_ms=2000)
+s = input_session_open({"pid": <game-pid>})
 set_keys(s["session_id"], down=["w"])                      # cruise
 set_keys(s["session_id"], down=["a", "space"], up=["w"])   # one SendInput batch, ups first
-input_session_heartbeat(s["session_id"])                   # keep the lease alive
+input_session_heartbeat(s["session_id"])                   # only while keys stay held between calls
 input_session_close(s["session_id"])                       # releases everything
 ```
 
 Safety contract:
 
 - The daemon knows exactly what each session holds and releases all of it when
-  the **lease** expires without a heartbeat, when any key is held longer than
-  `max_hold_ms`, when the session is closed or when the daemon shuts down.
+  the **lease** ends, when any key is held longer than `max_hold_ms`, when the
+  session is closed or when the daemon shuts down. Every call on the session renews
+  the lease (the MCP tool opens with 30 s, the daemon's own default is 2 s).
+- A session that holds nothing stays usable for 10 minutes past its lease. It is in
+  nobody's way meanwhile: another client can open the window without `takeover`, and
+  `install --restart` does not count it.
 - A lost foreground does not end input. With `focus="acquire_once"` (default)
   the session focuses at open, and when another window has taken the
   foreground before an injection it releases what it held (those edges reach
@@ -256,8 +274,8 @@ and injected key-downs do not auto-repeat the way a physical keyboard does.
 ## Timelines
 
 `run_timeline` moves timing into the daemon: the events below hold W for 2 s,
-overlap a 1 s yaw look and a 120 ms jump, and return one record per injected
-batch with `actual_ms` and `qpc_ns`.
+overlap a 1 s yaw look and a 120 ms jump. The daemon returns one record per injected
+batch with `actual_ms` and `qpc_ns`; the MCP tool sums them up unless `verbose=true`.
 
 ```python
 run_timeline(session_id, total_ms=2500, events=[
@@ -272,6 +290,8 @@ run_timeline(session_id, total_ms=2500, events=[
 - Ops: `down`/`up` (`key`, optional `mode`), `button_down`/`button_up`
   (`button`), `look` (`dx`, `dy`, `duration_ms`, `rate_hz`; relative mouse
   counts spread evenly, integer sum exact), `wheel` (`delta`).
+- The MCP tool also takes `tap` (`key`) and `click` (`button`), each with `hold_ms`
+  (default 60), and works out `total_ms` when it is left out.
 - Equal `t_ms` values become one `SendInput` batch, ups before downs. The
   scheduler runs at 1 ms timer resolution with a spin-wait for the last 2 ms.
 - Validation fails closed before any edge is sent: unknown keys, `t_ms`
@@ -373,8 +393,8 @@ Then use an MCP client:
 
 1. `list_targets()`
 2. `capture({"pid": <notepad-pid>})`
-3. `mouse_click(pid=<notepad-pid>, x=20, y=20, scope="capture", frame_id="<frame_id>")`
-4. `tap_key({"pid": <notepad-pid>}, "space")`
+3. `mouse_click(pid=<notepad-pid>, x=20, y=20, frame_id="<frame_id>")`
+4. `act([{"op": "key", "key": "space"}], pid=<notepad-pid>)`
 
-The click should land in the captured client area and `tap_key` should send one
-key-down/key-up pair.
+The click should land in the captured client area, and `act` should type one space
+and return a picture with `changed: true`.

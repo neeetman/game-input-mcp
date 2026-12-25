@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "MCP server for Windows game screenshots and OS-level keyboard/mouse input with capture↔client↔screen coordinate translation."
 requires-python = ">=3.10"
 dependencies = [
-    "mcp>=1.0.0",
+    "mcp>=1.10.0",
     "pillow>=10.0.0",
     "mss>=9.0.0; sys_platform == 'win32'",
     "dxcam>=0.3.0; sys_platform == 'win32'",
